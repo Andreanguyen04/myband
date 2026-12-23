@@ -10,7 +10,7 @@ on:
 
 jobs:
   build-ipa:
-    runs-on: xcode-27
+    runs-on: macos-26-intel
 
     steps:
       - name: Checkout repository
