@@ -37,6 +37,7 @@ final class BandLink: NSObject, ObservableObject {
         case check, appCheck, sync, live, send([Data]), notification(Data), hold, tap(TrialFace, ScoreSnapshot? = nil), liveSample(LiveSample)
         /// Asks the band how it would pair (docs/BIND.md step 1) and stops there.
         case bindProbe
+        case gnavProbe, gnavInstall, nav
 
         var canUseHold: Bool {
             switch self {
@@ -67,6 +68,9 @@ final class BandLink: NSObject, ObservableObject {
             case .tap(let face, _): return face.title
             case .liveSample: return "Live sample"
             case .bindProbe: return "bind probe"
+            case .gnavProbe: return "GNav probe"
+            case .gnavInstall: return "GNav install"
+            case .nav: return "Navigation"
             }
         }
     }
@@ -258,6 +262,16 @@ final class BandLink: NSObject, ObservableObject {
 
     @Published private(set) var appCheck = AppSupportCheck()
     @Published private(set) var tapStatus: TapTransfer.Step?
+    @Published private(set) var rpkStatus: RPKTransfer.Step?
+    @Published private(set) var navConnected = false
+    var rpkTransfer: RPKTransfer?
+    var onInterconnect: ((Data) -> Void)?
+    var onNavReady: (() -> Void)?
+    var onNavError: ((LinkError) -> Void)?
+
+    func setRPKStatus(_ step: RPKTransfer.Step?) { rpkStatus = step }
+    func setNavConnected(_ value: Bool) { navConnected = value }
+
     private(set) var tapBand: UUID?
     private(set) var selectedFace: TrialFace?
     private static let scoreVersionKey = "freebandScores.lastPackageVersion"
@@ -277,7 +291,7 @@ final class BandLink: NSObject, ObservableObject {
     private var target: BandTarget?
     private(set) var purpose = Purpose.sync
     /// Where the running session is; `phase` follows it except on a held session.
-    private var stage = Phase.idle {
+    var stage = Phase.idle {
         didSet { if purpose != .hold { phase = stage } }
     }
     /// The band to hold a session with (Stay connected), nil when the setting is off.
@@ -290,11 +304,11 @@ final class BandLink: NSObject, ObservableObject {
     private var buffer: [UInt8] = []
     /// Values waiting for the peripheral to accept writes without response, each with its characteristic.
     private var writeQueue: [(value: Data, characteristic: CBCharacteristic)] = []
-    private var seq: UInt8 = 0
+    var seq: UInt8 = 0
 
     /// The channel this connection speaks: V2 (005E/005F) or the older V1 (0051/0052/0053).
-    private enum Transport { case v2, v1 }
-    private var transport = Transport.v2
+    enum Transport { case v2, v1 }
+    var transport = Transport.v2
     /// V1: the three characteristics, and one MiV1Channel each, by UUID.
     private var v1Characteristics: [CBUUID: CBCharacteristic] = [:]
     private var v1Channels: [CBUUID: MiV1Channel] = [:]
@@ -303,12 +317,12 @@ final class BandLink: NSObject, ObservableObject {
     private var sliceTimers: [CBUUID: Int] = [:]
     private var sliceTimerSerial = 0
     /// Data frames by sequence number, kept so a NACK can resend them; the UInt8 key bounds it to 256.
-    private var sentFrames: [UInt8: Data] = [:]
+    var sentFrames: [UInt8: Data] = [:]
     private var phoneNonce = Data()
-    private var keys: MiAuth.SessionKeys?
-    private var active = false
-    private var authed = false
-    private var finishing = false
+    var keys: MiAuth.SessionKeys?
+    var active = false
+    var authed = false
+    var finishing = false
     private var realtimeOn = false
     private var pulse = SyncPulse()
 
@@ -321,7 +335,7 @@ final class BandLink: NSObject, ObservableObject {
     private var currentRetried = false
     private var assembler = ActivityAssembler()
     private var fileToken = 0
-    private var run = 0
+    var run = 0
     var sessionToken: Int { run }
     private(set) var lastCompletedToken: Int?
     private var restored: CBPeripheral?
@@ -352,7 +366,7 @@ final class BandLink: NSObject, ObservableObject {
     /// Factory file dumps (13/2) already logged in this session, by name.
     private var factoryDumps: Set<String> = []
     /// The command being handled, so a reply nobody handles can be logged with its bytes.
-    private var lastCommandBody = Data()
+    var lastCommandBody = Data()
 
     /// `restoresState`: let iOS relaunch the app for the held session's Bluetooth events. Needs the
     /// `bluetooth-central` background mode, and one such manager per process.
@@ -437,6 +451,12 @@ final class BandLink: NSObject, ObservableObject {
             tapBand = target.id
             tapStatus = .connecting
         }
+        if purpose == .gnavProbe || purpose == .gnavInstall {
+            rpkStatus = .connecting
+        }
+        if purpose == .nav {
+            navConnected = false
+        }
         bandID = target.id
         if purpose != .hold {
             // A held session leaves what the screens show as it was.
@@ -502,6 +522,8 @@ final class BandLink: NSObject, ObservableObject {
         guard active, purpose != .hold else { return }
         if purpose == .appCheck { appCheck.stop("cancelled") }
         if purpose.isInstall { endTap("Stop") }
+        if purpose == .gnavProbe || purpose == .gnavInstall { endRPK("Stop") }
+        if purpose == .nav { navConnected = false }
         note("stopped by user")
         finish()
     }
@@ -752,6 +774,11 @@ final class BandLink: NSObject, ObservableObject {
             watchTap()
             return
         }
+        if purpose == .gnavProbe || purpose == .gnavInstall {
+            stage = .reading
+            beginRPKSession(probeOnly: purpose == .gnavProbe)
+            return
+        }
         sendCommand(MiAuth.clockCommand(is24Hour: MiAuth.phoneUses24Hour), encrypted: true)
         sendCommand(MiAuth.systemGet(2), encrypted: true)
         sendCommand(MiAuth.systemGet(78), encrypted: true)
@@ -761,6 +788,17 @@ final class BandLink: NSObject, ObservableObject {
             holdState = .connected
             holdFailures = 0
             note("auth ok → holding the session")
+            return
+        }
+        if purpose == .nav {
+            guard transport == .v2, keys != nil else {
+                fail(.channelUnavailable)
+                return
+            }
+            stage = .live
+            navConnected = true
+            note("auth ok → nav interconnect open")
+            onNavReady?()
             return
         }
         runAuthenticatedWork()
@@ -895,6 +933,15 @@ final class BandLink: NSObject, ObservableObject {
                 sendCommand(next, encrypted: true)
             }
             serviceTap()
+            return
+        }
+        if (purpose == .gnavProbe || purpose == .gnavInstall), authed,
+           type == RPKWireSpec.commandType || type == RPKWireSpec.massType || (type == 2 && subtype == 2) {
+            handleRPKCommand(command, raw: lastCommandBody)
+            return
+        }
+        if authed, type == InterconnectWireSpec.commandType {
+            handleInterconnect(command, raw: lastCommandBody)
             return
         }
         switch (type, subtype) {
@@ -1188,7 +1235,7 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     /// Stop streaming, then return a healthy V2 channel to the hold or tear down.
-    private func finish() {
+    func finish() {
         guard active, !finishing else { return }
         finishing = true
         stopRealtime()
@@ -1241,6 +1288,14 @@ final class BandLink: NSObject, ObservableObject {
             default: return .partial("Freeband Tap")
             }
         }
+        if purpose == .gnavProbe || purpose == .gnavInstall {
+            switch rpkStatus {
+            case .probeSupported, .installed, .present: return .complete
+            case .stopped(let error): return .partial(error)
+            default: return .partial("GNav")
+            }
+        }
+        if purpose == .nav { return .complete }
         guard purpose == .sync else { return .complete }
         if fileListMissing || fileStage == .idle || fileStage == .listingToday || fileStage == .listingPast {
             return .partial(String(localized: "Couldn't get the file list. Records come with the next sync.", comment: "Partial sync"))
@@ -1258,6 +1313,13 @@ final class BandLink: NSObject, ObservableObject {
         if purpose == .appCheck { appCheck.stop(error.code) }
         if purpose.isSampling { sampleState = .stopped(error.message) }
         if purpose.isInstall, tapStatus?.terminal != true { tapStatus = .stopped(error.message) }
+        if purpose == .gnavProbe || purpose == .gnavInstall, rpkStatus?.terminal != true {
+            rpkStatus = .stopped(error.message)
+        }
+        if purpose == .nav {
+            navConnected = false
+            onNavError?(error)
+        }
         note("error: \(error.code)")
         if purpose == .hold {
             holdFailed(error)
@@ -1280,6 +1342,8 @@ final class BandLink: NSObject, ObservableObject {
     /// Hands the channel back to Mi Fitness.
     private func release() {
         tapTransfer = nil
+        rpkTransfer = nil
+        navConnected = false
         if case .tap(.scores, _) = purpose { purpose = .tap(.scores) }
         if case .notification = purpose { purpose = .notification(Data()) }
         sampleCity = nil
@@ -1397,7 +1461,7 @@ final class BandLink: NSObject, ObservableObject {
         }
     }
 
-    private func sendCommand(_ protobuf: Data, encrypted: Bool) {
+    func sendCommand(_ protobuf: Data, encrypted: Bool) {
         if transport == .v1 {
             // The V1 channel encrypts once the watch has accepted the login, which is exactly when
             // callers pass `encrypted: true`.
@@ -1413,7 +1477,7 @@ final class BandLink: NSObject, ObservableObject {
         seq &+= 1
     }
 
-    private func send(_ frame: Data) {
+    func send(_ frame: Data) {
         guard let p = peripheral, let tx else { return }
         let size = max(20, p.maximumWriteValueLength(for: .withoutResponse))
         var offset = 0
@@ -1452,9 +1516,17 @@ final class BandLink: NSObject, ObservableObject {
                     transfer.acknowledge(packet.seq)
                     serviceTap()
                 }
+                if let transfer = rpkTransfer, !finishing {
+                    transfer.acknowledge(packet.seq)
+                    serviceRPK()
+                }
             case MiFrame.kindNack:
                 if let transfer = tapTransfer, transfer.total > 0 {
                     if !finishing { resendTap(transfer.retry(from: packet.seq)) }
+                    continue
+                }
+                if let transfer = rpkTransfer, transfer.total > 0 {
+                    if !finishing { resendRPK(transfer.retry(from: packet.seq)) }
                     continue
                 }
                 // The NACK carries the seq the device expects next: resend what was sent from there
@@ -1589,7 +1661,7 @@ final class BandLink: NSObject, ObservableObject {
 
     // MARK: helpers
 
-    private func after(_ seconds: TimeInterval, _ thisRun: Int, _ work: @escaping () -> Void) {
+    func after(_ seconds: TimeInterval, _ thisRun: Int, _ work: @escaping () -> Void) {
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
             guard let self, self.run == thisRun else { return }
             work()
