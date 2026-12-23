@@ -4,6 +4,10 @@ options:
   developmentLanguage: en
   deploymentTarget:
     iOS: "17.0"
+packages:
+  MapLibre:
+    url: https://github.com/maplibre/maplibre-gl-native-distribution
+    from: "7.1.0"
 settings:
   base:
     DEVELOPMENT_TEAM: 6U58AKY6F8
@@ -21,6 +25,9 @@ targets:
       - path: Freeband
         excludes:
           - "**/*.old"
+    dependencies:
+      - package: MapLibre
+        product: MapLibre
     info:
       path: Freeband/Info.plist
       properties:
