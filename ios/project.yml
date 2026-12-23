@@ -24,14 +24,15 @@ targets:
     info:
       path: Freeband/Info.plist
       properties:
-        CFBundleDisplayName: Freeband
+        CFBundleDisplayName: "Tan's band"
         UIAppFonts: [OpenSauceSans-Regular.otf, OpenSauceSans-Medium.otf, OpenSauceSans-SemiBold.otf]
         CFBundleDevelopmentRegion: en
         CFBundleLocalizations: [en, tr]
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSBluetoothAlwaysUsageDescription: Freeband uses Bluetooth to talk directly to the band on your wrist.
-        NSLocationWhenInUseUsageDescription: If you turn on Share location with the band, Freeband sends this phone's location to your band when the band asks for it. It goes nowhere else.
+        NSLocationWhenInUseUsageDescription: "Tan's band uses your location for turn-by-turn navigation on your band and Share location requests."
+        NSLocationAlwaysAndWhenInUseUsageDescription: "Tan's band uses your location in the background to keep sending turn-by-turn directions to your band while your screen is locked."
         ITSAppUsesNonExemptEncryption: false
         LSApplicationCategoryType: public.app-category.healthcare-fitness
         UILaunchScreen: {}
@@ -41,7 +42,8 @@ targets:
         UIRequiredDeviceCapabilities: [bluetooth-le]
         # Stay connected (docs/STAY-CONNECTED.md): Bluetooth events in the background, and ringing for Find Phone.
         # fetch: background refresh runs a sync (AppModel.registerBackgroundRefresh).
-        UIBackgroundModes: [bluetooth-central, audio, fetch]
+        # location: turn-by-turn navigation updates while locked.
+        UIBackgroundModes: [bluetooth-central, audio, fetch, location]
         BGTaskSchedulerPermittedIdentifiers: [dev.cobanov.freeband.sync]
     settings:
       base:
