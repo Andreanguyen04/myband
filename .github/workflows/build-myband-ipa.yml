@@ -1,0 +1,38 @@
+name: Build MyBand IPA (Unsigned)
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - "ios/**"
+      - ".github/workflows/build-myband-ipa.yml"
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: xcode-27
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Verify Xcode and install XcodeGen
+        run: |
+          xcodebuild -version
+          command -v xcodegen >/dev/null || brew install xcodegen
+          xcodegen --version
+
+      - name: Build unsigned IPA
+        working-directory: ios
+        run: |
+          ls -la
+          chmod +x tools/build-ipa.sh
+          sh tools/build-ipa.sh
+          find build -maxdepth 3 -name "*.ipa" -ls
+
+      - name: Upload MyBand IPA
+        uses: actions/upload-artifact@v7
+        with:
+          name: MyBand-unsigned-ipa
+          path: ios/build/*.ipa
+          if-no-files-found: error
