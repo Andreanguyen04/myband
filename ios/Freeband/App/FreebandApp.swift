@@ -36,6 +36,11 @@ struct FreebandApp: App {
 }
 
 struct RootView: View {
+    private enum RootTab: Hashable {
+        case app(AppTab)
+        case nav
+    }
+
     @AppStorage("onboarded") private var onboarded = false
     @AppStorage(AppearanceSetting.storageKey) private var appearance = AppearanceSetting.system.rawValue
     @AppStorage("selectedBand") private var selectedBand = ""
@@ -43,6 +48,7 @@ struct RootView: View {
     @EnvironmentObject private var link: BandLink
     @EnvironmentObject private var session: AppSession
     @StateObject private var router = AppRouter()
+    @State private var rootTab: RootTab = .app(.today)
     @Environment(\.scenePhase) private var scenePhase
     @Query(sort: \Band.addedAt) private var bands: [Band]
     @State private var showsOnboarding = DebugScreen.current == .onboarding
@@ -56,19 +62,22 @@ struct RootView: View {
             } else if (onboarded || session.isDemo) && !showsOnboarding {
                 VStack(spacing: 0) {
                     if session.isDemo { DemoBanner() }
-                    TabView(selection: $router.tab) {
+                    TabView(selection: $rootTab) {
                         TodayView()
                             .tabItem { Label("Today", systemImage: "circle.dashed") }
-                            .tag(AppTab.today)
+                            .tag(RootTab.app(.today))
                         SleepView()
                             .tabItem { Label("Sleep", systemImage: "moon") }
-                            .tag(AppTab.sleep)
+                            .tag(RootTab.app(.sleep))
                         TrendsView()
                             .tabItem { Label("Trends", systemImage: "chart.xyaxis.line") }
-                            .tag(AppTab.trends)
+                            .tag(RootTab.app(.trends))
+                        NavView()
+                            .tabItem { Label("Dẫn đường", systemImage: "map") }
+                            .tag(RootTab.nav)
                         BandView()
                             .tabItem { Label("Band", systemImage: "rectangle.portrait") }
-                            .tag(AppTab.band)
+                            .tag(RootTab.app(.band))
                     }
                 }
                 .sheet(isPresented: $router.showsLive) {
@@ -99,6 +108,16 @@ struct RootView: View {
         }
         .onChange(of: selectedBand) { model.updateHold() }
         .onChange(of: bands.count) { model.updateHold() }
+        .onChange(of: rootTab) { _, new in
+            if case .app(let tab) = new, router.tab != tab {
+                router.tab = tab
+            }
+        }
+        .onChange(of: router.tab) { _, new in
+            if rootTab != .app(new) {
+                rootTab = .app(new)
+            }
+        }
         .fullScreenCover(isPresented: Binding(get: { model.phoneRinging }, set: { if !$0 { model.stopFindPhone() } })) {
             FindPhoneView()
         }
@@ -116,7 +135,10 @@ struct RootView: View {
                 try? await Task.sleep(for: .seconds(15), tolerance: .seconds(2))
             }
         }
-        .onAppear(perform: applyDebugScreen)
+        .onAppear {
+            applyDebugScreen()
+            rootTab = .app(router.tab)
+        }
     }
 
     /// Plan section 4: sync on open when the last sync is over 15 minutes old.
