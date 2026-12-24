@@ -192,7 +192,14 @@ struct RootView: View {
             Group {
                 if let band {
                     // Kiểm tra lại hàm khởi tạo BandTarget thực tế trong repo trước khi commit
-                    GNavView(link: link, target: BandTarget(band))
+                   Group {
+    if let target = model.target(for: band) {
+        GNavView(link: link, target: target)
+    } else {
+        Text("No auth key found for this band.")
+            .padding()
+    }
+}
                 } else {
                     ContentUnavailableView(
                         "Chưa có Mi Band",
