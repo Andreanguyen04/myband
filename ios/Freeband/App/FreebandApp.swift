@@ -52,6 +52,9 @@ struct RootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Query(sort: \Band.addedAt) private var bands: [Band]
     @State private var showsOnboarding = DebugScreen.current == .onboarding
+    @AppStorage("gnav.installPromptShown") private var gnavPromptShown = false
+    @State private var showGNavPrompt = false
+    @State private var showGNavSheet = false
 
     private var band: Band? { bands.first { $0.id.uuidString == selectedBand } ?? bands.first }
 
@@ -85,6 +88,59 @@ struct RootView: View {
                 }
                 .sheet(isPresented: $router.addingBand) {
                     KeyImportSheet { _ in router.addingBand = false }
+                }
+                .task(id: scenePhase) {
+                    guard scenePhase == .active,
+                          !gnavPromptShown,
+                          !session.isDemo,
+                          onboarded,
+                          !showsOnboarding else { return }
+                    do {
+                        try await Task.sleep(for: .milliseconds(600))
+                    } catch {
+                        return
+                    }
+                    guard scenePhase == .active,
+                          !gnavPromptShown,
+                          !showGNavSheet,
+                          !router.showsLive,
+                          !router.addingBand,
+                          !model.phoneRinging else { return }
+                    showGNavPrompt = true
+                }
+                .alert("Cài đặt GNav lên Mi Band?", isPresented: $showGNavPrompt) {
+                    Button("Mở trình cài") {
+                        gnavPromptShown = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                            showGNavSheet = true
+                        }
+                    }
+                    Button("Để sau", role: .cancel) {
+                        gnavPromptShown = true
+                    }
+                } message: {
+                    Text("Hãy tắt hẳn Mi Fitness chạy nền trước khi thao tác. Trong màn hình GNav, bấm Probe Band (20/0) trước rồi mới bấm Install gnav.rpk.")
+                }
+                .sheet(isPresented: $showGNavSheet) {
+                    NavigationStack {
+                        Group {
+                            if let band {
+                                // TODO: Kiểm tra lại đúng cách khởi tạo BandTarget từ `band: Band` trong repo
+                                GNavView(link: link, target: BandTarget(band))
+                            } else {
+                                ContentUnavailableView(
+                                    "Chưa có Mi Band",
+                                    systemImage: "applewatch.slash",
+                                    description: Text("Hãy ghép nối hoặc chọn Mi Band trong app trước khi cài GNav.")
+                                )
+                            }
+                        }
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("Đóng") { showGNavSheet = false }
+                            }
+                        }
+                    }
                 }
             } else {
                 OnboardingView()
