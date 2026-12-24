@@ -1,3 +1,4 @@
+import Combine
 import CoreLocation
 import Foundation
 import MapKit
@@ -48,6 +49,10 @@ final class RoutingService: NSObject, ObservableObject {
     private var lastMapSentAt: TimeInterval = 0
     private var lastRerouteAt: TimeInterval = 0
     private var renderingMap = false
+    private var activeDirections: MKDirections?
+    #if canImport(MapLibre)
+    private var snapshotter: MLNMapSnapshotter?
+    #endif
 
     override init() {
         super.init()
@@ -60,6 +65,8 @@ final class RoutingService: NSObject, ObservableObject {
     func start(to item: MKMapItem, transport: MKDirectionsTransportType = .automobile) {
         destination = item
         isNavigating = true
+        lastSentAt = 0
+        lastMapSentAt = 0
         statusText = "Requesting location…"
         if manager.authorizationStatus == .notDetermined {
             manager.requestWhenInUseAuthorization()
@@ -75,6 +82,15 @@ final class RoutingService: NSObject, ObservableObject {
         route = nil
         steps = []
         stepIndex = 0
+        lastSentAt = 0
+        lastMapSentAt = 0
+        renderingMap = false
+        activeDirections?.cancel()
+        activeDirections = nil
+        #if canImport(MapLibre)
+        snapshotter?.cancel()
+        snapshotter = nil
+        #endif
         manager.stopUpdatingLocation()
         manager.allowsBackgroundLocationUpdates = false
         statusText = "Stopped"
@@ -82,27 +98,33 @@ final class RoutingService: NSObject, ObservableObject {
     }
 
     func calculateRoute(to item: MKMapItem, transport: MKDirectionsTransportType = .automobile) {
+        activeDirections?.cancel()
         statusText = "Calculating route…"
         let req = MKDirections.Request()
         req.source = MKMapItem.forCurrentLocation()
         req.destination = item
         req.transportType = transport
-        MKDirections(request: req).calculate { [weak self] response, error in
-            guard let self else { return }
-            if let error {
-                self.statusText = "Route error: \(error.localizedDescription)"
-                return
-            }
-            guard let best = response?.routes.first else {
-                self.statusText = "No route found"
-                return
-            }
-            self.route = best
-            self.steps = best.steps.filter { !$0.instructions.isEmpty }
-            self.stepIndex = 0
-            self.statusText = "Navigating"
-            if let loc = self.lastLocation {
-                self.pushUpdate(from: loc, force: true)
+        let directions = MKDirections(request: req)
+        activeDirections = directions
+        directions.calculate { [weak self] response, error in
+            DispatchQueue.main.async {
+                guard let self, self.isNavigating else { return }
+                self.activeDirections = nil
+                if let error {
+                    self.statusText = "Route error: \(error.localizedDescription)"
+                    return
+                }
+                guard let best = response?.routes.first else {
+                    self.statusText = "No route found"
+                    return
+                }
+                self.route = best
+                self.steps = best.steps.filter { !$0.instructions.isEmpty }
+                self.stepIndex = 0
+                self.statusText = "Navigating"
+                if let loc = self.lastLocation {
+                    self.pushUpdate(from: loc, force: true)
+                }
             }
         }
     }
@@ -185,29 +207,46 @@ final class RoutingService: NSObject, ObservableObject {
         #if canImport(MapLibre)
         guard let styleURL = mapStyleURL, let route else { done(nil); return }
         renderingMap = true
-        let opts = MLNMapSnapshotOptions(styleURL: styleURL)
-        opts.size = CGSize(width: 212, height: 212)
+        let size = CGSize(width: 212, height: 212)
+        let rawCourse = lastLocation?.course ?? -1
+        let heading = rawCourse >= 0 ? rawCourse : 0
+        let camera = MLNMapCamera(
+            lookingAtCenter: center,
+            altitude: 600,
+            pitch: 0,
+            heading: heading
+        )
+        let opts = MLNMapSnapshotOptions(styleURL: styleURL, camera: camera, size: size)
         opts.scale = 1.0
-        opts.camera = MLNMapCamera(lookingAtCenter: center, altitude: 600, pitch: 0, heading: lastLocation?.course ?? 0)
-        let snapshotter = MLNMapSnapshotter(options: opts)
-        snapshotter.start { [weak self] snapshot, _ in
-            defer { self?.renderingMap = false }
-            guard let snapshot else { done(nil); return }
-            let rendered = UIGraphicsImageRenderer(size: opts.size).image { ctx in
-                snapshot.image.draw(at: .zero)
-                let count = route.polyline.pointCount
-                var coords = [CLLocationCoordinate2D](repeating: kCLLocationCoordinate2DInvalid, count: count)
-                route.polyline.getCoordinates(&coords, range: NSRange(location: 0, length: count))
-                guard let first = coords.first else { return }
-                let path = UIBezierPath()
-                path.move(to: snapshot.point(for: first))
-                for c in coords.dropFirst() { path.addLine(to: snapshot.point(for: c)) }
-                ctx.cgContext.setStrokeColor(UIColor.systemCyan.cgColor)
-                ctx.cgContext.setLineWidth(4)
-                ctx.cgContext.addPath(path.cgPath)
-                ctx.cgContext.strokePath()
+
+        snapshotter?.cancel()
+        let snap = MLNMapSnapshotter(options: opts)
+        snapshotter = snap
+        snap.start { [weak self] snapshot, _ in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.renderingMap = false
+                self.snapshotter = nil
+                guard self.isNavigating, let snapshot else { done(nil); return }
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = 1.0
+                let rendered = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+                    snapshot.image.draw(at: .zero)
+                    let count = route.polyline.pointCount
+                    guard count > 0 else { return }
+                    var coords = [CLLocationCoordinate2D](repeating: kCLLocationCoordinate2DInvalid, count: count)
+                    route.polyline.getCoordinates(&coords, range: NSRange(location: 0, length: count))
+                    guard let first = coords.first else { return }
+                    let path = UIBezierPath()
+                    path.move(to: snapshot.point(for: first))
+                    for c in coords.dropFirst() { path.addLine(to: snapshot.point(for: c)) }
+                    ctx.cgContext.setStrokeColor(UIColor.systemCyan.cgColor)
+                    ctx.cgContext.setLineWidth(4)
+                    ctx.cgContext.addPath(path.cgPath)
+                    ctx.cgContext.strokePath()
+                }
+                done(rendered.pngData()?.base64EncodedString())
             }
-            done(rendered.pngData()?.base64EncodedString())
         }
         #else
         done(nil)
