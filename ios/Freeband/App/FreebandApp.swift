@@ -56,144 +56,184 @@ struct RootView: View {
     @State private var showGNavPrompt = false
     @State private var showGNavSheet = false
 
-    private var band: Band? { bands.first { $0.id.uuidString == selectedBand } ?? bands.first }
+    private var band: Band? {
+        bands.first { $0.id.uuidString == selectedBand } ?? bands.first
+    }
+
+    private var shouldRefreshNearby: Bool {
+        scenePhase == .active && !model.checkingApps && !session.isDemo && !bands.isEmpty
+    }
+
+    private var nearbyTaskID: [UUID] {
+        shouldRefreshNearby ? bands.map(\.id) : []
+    }
+
+    private var phoneRingingBinding: Binding<Bool> {
+        Binding(
+            get: { model.phoneRinging },
+            set: { if !$0 { model.stopFindPhone() } }
+        )
+    }
 
     var body: some View {
-        Group {
-            if model.checkingApps {
-                AppSupportView()
-            } else if (onboarded || session.isDemo) && !showsOnboarding {
-                VStack(spacing: 0) {
-                    if session.isDemo { DemoBanner() }
-                    TabView(selection: $rootTab) {
-                        TodayView()
-                            .tabItem { Label("Today", systemImage: "circle.dashed") }
-                            .tag(RootTab.app(.today))
-                        SleepView()
-                            .tabItem { Label("Sleep", systemImage: "moon") }
-                            .tag(RootTab.app(.sleep))
-                        TrendsView()
-                            .tabItem { Label("Trends", systemImage: "chart.xyaxis.line") }
-                            .tag(RootTab.app(.trends))
-                        NavView()
-                            .tabItem { Label("Dẫn đường", systemImage: "map") }
-                            .tag(RootTab.nav)
-                        BandView()
-                            .tabItem { Label("Band", systemImage: "rectangle.portrait") }
-                            .tag(RootTab.app(.band))
-                    }
+        mainContent
+            .environmentObject(router)
+            .tint(.textPrimary)
+            .preferredColorScheme(AppearanceSetting(rawValue: appearance)?.colorScheme)
+            .onChange(of: scenePhase) { _, phase in
+                // Live mode keeps the band measuring; never leave it running in the background.
+                if phase == .background { model.enterBackground() }
+                if phase == .active && !model.checkingApps {
+                    model.refreshSharedLocation()
+                    autoSync()
+                    // A held session waiting out a retry opens now (after the sync, if one started).
+                    model.updateHold()
                 }
-                .sheet(isPresented: $router.showsLive) {
-                    if let band { LiveSheet(band: band) }
+            }
+            .onChange(of: link.bluetooth) { _, state in
+                if state == .poweredOn, scenePhase == .active { autoSync() }
+            }
+            .onChange(of: selectedBand) { model.updateHold() }
+            .onChange(of: bands.count) { model.updateHold() }
+            .onChange(of: rootTab) { _, new in
+                if case .app(let tab) = new, router.tab != tab {
+                    router.tab = tab
                 }
-                .sheet(isPresented: $router.addingBand) {
-                    KeyImportSheet { _ in router.addingBand = false }
+            }
+            .onChange(of: router.tab) { _, new in
+                if rootTab != .app(new) {
+                    rootTab = .app(new)
                 }
-                .task(id: scenePhase) {
-                    guard scenePhase == .active,
-                          !gnavPromptShown,
-                          !session.isDemo,
-                          onboarded,
-                          !showsOnboarding else { return }
-                    do {
-                        try await Task.sleep(for: .milliseconds(600))
-                    } catch {
-                        return
-                    }
-                    guard scenePhase == .active,
-                          !gnavPromptShown,
-                          !showGNavSheet,
-                          !router.showsLive,
-                          !router.addingBand,
-                          !model.phoneRinging else { return }
-                    showGNavPrompt = true
+            }
+            .fullScreenCover(isPresented: phoneRingingBinding) {
+                FindPhoneView()
+            }
+            .onChange(of: link.phase) { old, new in
+                if new == .live, old != .live { router.liveEndsAt = Date().addingTimeInterval(BandLink.liveLimit) }
+                if new != .live, old == .live { router.liveEndsAt = nil }
+            }
+            .onChange(of: onboarded) { _, done in
+                if !done { showsOnboarding = false }
+            }
+            .task(id: nearbyTaskID) {
+                await runNearbyRefreshTask()
+            }
+            .onAppear {
+                applyDebugScreen()
+                rootTab = .app(router.tab)
+            }
+    }
+
+    @ViewBuilder
+    private var mainContent: some View {
+        if model.checkingApps {
+            AppSupportView()
+        } else if (onboarded || session.isDemo) && !showsOnboarding {
+            mainAppView
+        } else {
+            OnboardingView()
+        }
+    }
+
+    private var mainAppView: some View {
+        VStack(spacing: 0) {
+            if session.isDemo { DemoBanner() }
+            mainTabView
+        }
+        .sheet(isPresented: $router.showsLive) {
+            if let band { LiveSheet(band: band) }
+        }
+        .sheet(isPresented: $router.addingBand) {
+            KeyImportSheet { _ in router.addingBand = false }
+        }
+        .task(id: scenePhase) {
+            await runGNavPromptTask()
+        }
+        .alert("Cài đặt GNav lên Mi Band?", isPresented: $showGNavPrompt) {
+            Button("Mở trình cài") {
+                gnavPromptShown = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    showGNavSheet = true
                 }
-                .alert("Cài đặt GNav lên Mi Band?", isPresented: $showGNavPrompt) {
-                    Button("Mở trình cài") {
-                        gnavPromptShown = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                            showGNavSheet = true
-                        }
-                    }
-                    Button("Để sau", role: .cancel) {
-                        gnavPromptShown = true
-                    }
-                } message: {
-                    Text("Hãy tắt hẳn Mi Fitness chạy nền trước khi thao tác. Trong màn hình GNav, bấm Probe Band (20/0) trước rồi mới bấm Install gnav.rpk.")
+            }
+            Button("Để sau", role: .cancel) {
+                gnavPromptShown = true
+            }
+        } message: {
+            Text("Hãy tắt hẳn Mi Fitness chạy nền trước khi thao tác. Trong màn hình GNav, bấm Probe Band (20/0) trước rồi mới bấm Install gnav.rpk.")
+        }
+        .sheet(isPresented: $showGNavSheet) {
+            gnavSheetView
+        }
+    }
+
+    private var mainTabView: some View {
+        TabView(selection: $rootTab) {
+            TodayView()
+                .tabItem { Label("Today", systemImage: "circle.dashed") }
+                .tag(RootTab.app(.today))
+            SleepView()
+                .tabItem { Label("Sleep", systemImage: "moon") }
+                .tag(RootTab.app(.sleep))
+            TrendsView()
+                .tabItem { Label("Trends", systemImage: "chart.xyaxis.line") }
+                .tag(RootTab.app(.trends))
+            NavView()
+                .tabItem { Label("Dẫn đường", systemImage: "map") }
+                .tag(RootTab.nav)
+            BandView()
+                .tabItem { Label("Band", systemImage: "rectangle.portrait") }
+                .tag(RootTab.app(.band))
+        }
+    }
+
+    private var gnavSheetView: some View {
+        NavigationStack {
+            Group {
+                if let band {
+                    // Kiểm tra lại hàm khởi tạo BandTarget thực tế trong repo trước khi commit
+                    GNavView(link: link, target: BandTarget(band))
+                } else {
+                    ContentUnavailableView(
+                        "Chưa có Mi Band",
+                        systemImage: "applewatch.slash",
+                        description: Text("Hãy ghép nối hoặc chọn Mi Band trong app trước khi cài GNav.")
+                    )
                 }
-                .sheet(isPresented: $showGNavSheet) {
-                    NavigationStack {
-                        Group {
-                            if let band {
-                                // TODO: Kiểm tra lại đúng cách khởi tạo BandTarget từ `band: Band` trong repo
-                                GNavView(link: link, target: BandTarget(band))
-                            } else {
-                                ContentUnavailableView(
-                                    "Chưa có Mi Band",
-                                    systemImage: "applewatch.slash",
-                                    description: Text("Hãy ghép nối hoặc chọn Mi Band trong app trước khi cài GNav.")
-                                )
-                            }
-                        }
-                        .toolbar {
-                            ToolbarItem(placement: .cancellationAction) {
-                                Button("Đóng") { showGNavSheet = false }
-                            }
-                        }
-                    }
+            }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Đóng") { showGNavSheet = false }
                 }
-            } else {
-                OnboardingView()
             }
         }
-        .environmentObject(router)
-        .tint(.textPrimary)
-        .preferredColorScheme(AppearanceSetting(rawValue: appearance)?.colorScheme)
-        .onChange(of: scenePhase) { _, phase in
-            // Live mode keeps the band measuring; never leave it running in the background.
-            if phase == .background { model.enterBackground() }
-            if phase == .active && !model.checkingApps {
-                model.refreshSharedLocation()
-                autoSync()
-                // A held session waiting out a retry opens now (after the sync, if one started).
-                model.updateHold()
-            }
+    }
+
+    private func runGNavPromptTask() async {
+        guard scenePhase == .active,
+              !gnavPromptShown,
+              !session.isDemo,
+              onboarded,
+              !showsOnboarding else { return }
+        do {
+            try await Task.sleep(for: .milliseconds(600))
+        } catch {
+            return
         }
-        .onChange(of: link.bluetooth) { _, state in
-            if state == .poweredOn, scenePhase == .active { autoSync() }
-        }
-        .onChange(of: selectedBand) { model.updateHold() }
-        .onChange(of: bands.count) { model.updateHold() }
-        .onChange(of: rootTab) { _, new in
-            if case .app(let tab) = new, router.tab != tab {
-                router.tab = tab
-            }
-        }
-        .onChange(of: router.tab) { _, new in
-            if rootTab != .app(new) {
-                rootTab = .app(new)
-            }
-        }
-        .fullScreenCover(isPresented: Binding(get: { model.phoneRinging }, set: { if !$0 { model.stopFindPhone() } })) {
-            FindPhoneView()
-        }
-        .onChange(of: link.phase) { old, new in
-            if new == .live, old != .live { router.liveEndsAt = Date().addingTimeInterval(BandLink.liveLimit) }
-            if new != .live, old == .live { router.liveEndsAt = nil }
-        }
-        .onChange(of: onboarded) { _, done in
-            if !done { showsOnboarding = false }
-        }
-        .task(id: scenePhase == .active && !model.checkingApps && !session.isDemo ? bands.map(\.id) : []) {
-            guard scenePhase == .active, !model.checkingApps, !session.isDemo, !bands.isEmpty else { return }
-            while !Task.isCancelled {
-                link.refreshNearby(bands.map { ($0.id, $0.macSuffix) })
-                try? await Task.sleep(for: .seconds(15), tolerance: .seconds(2))
-            }
-        }
-        .onAppear {
-            applyDebugScreen()
-            rootTab = .app(router.tab)
+        guard scenePhase == .active,
+              !gnavPromptShown,
+              !showGNavSheet,
+              !router.showsLive,
+              !router.addingBand,
+              !model.phoneRinging else { return }
+        showGNavPrompt = true
+    }
+
+    private func runNearbyRefreshTask() async {
+        guard shouldRefreshNearby else { return }
+        while !Task.isCancelled {
+            link.refreshNearby(bands.map { ($0.id, $0.macSuffix) })
+            try? await Task.sleep(for: .seconds(15), tolerance: .seconds(2))
         }
     }
 
